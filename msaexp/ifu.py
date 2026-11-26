@@ -791,35 +791,41 @@ def ifu_sky_from_fixed_slit(
 
     from jwst.extract_2d import Extract2dStep
 
+    from grizli import jwst_utils
+
     from .pipeline_extended import assign_wcs_with_extended
 
-    _im = pyfits.open(rate_file)
-    rate_sci = _im["SCI"].data * 1
-    rate_err = _im["ERR"].data * 1
-    rate_dq = _im["DQ"].data * 1
-    rate_var_rnoise = _im["VAR_RNOISE"].data * 1
-    rate_var_poisson = _im["VAR_POISSON"].data * 1
+    hdulist = pyfits.open(rate_file)
+    rate_sci = hdulist["SCI"].data * 1
+    rate_err = hdulist["ERR"].data * 1
+    rate_dq = hdulist["DQ"].data * 1
+    rate_var_rnoise = hdulist["VAR_RNOISE"].data * 1
+    rate_var_poisson = hdulist["VAR_POISSON"].data * 1
 
-    ORIG_EXPTYPE = _im[0].header["EXP_TYPE"]
+    ORIG_EXPTYPE = hdulist[0].header["EXP_TYPE"]
     fixed_slit = "S200A1"
     if ORIG_EXPTYPE != "NRS_FIXEDSLIT":
-        _im[0].header["EXP_TYPE"] = "NRS_FIXEDSLIT"
-        _im[0].header["APERNAME"] = f"NRS_{fixed_slit}_SLIT"
-        _im[0].header["OPMODE"] = "FIXEDSLIT"
-        _im[0].header["FXD_SLIT"] = fixed_slit
+        hdulist[0].header["EXP_TYPE"] = "NRS_FIXEDSLIT"
+        hdulist[0].header["APERNAME"] = f"NRS_{fixed_slit}_SLIT"
+        hdulist[0].header["OPMODE"] = "FIXEDSLIT"
+        hdulist[0].header["FXD_SLIT"] = fixed_slit
 
-    gr = _im[0].header["GRATING"]
+    gr = hdulist[0].header["GRATING"]
     if gr == "PRISM":
-        _im[0].header["FILTER"] = "CLEAR"
+        hdulist[0].header["FILTER"] = "CLEAR"
     elif gr.startswith("G140"):
-        _im[0].header["FILTER"] = "F100LP"
+        hdulist[0].header["FILTER"] = "F100LP"
     elif gr.startswith("G235"):
-        _im[0].header["FILTER"] = "F170LP"
+        hdulist[0].header["FILTER"] = "F170LP"
     elif gr.startswith("G395"):
-        _im[0].header["FILTER"] = "F290LP"
+        hdulist[0].header["FILTER"] = "F290LP"
 
-    with_wcs = assign_wcs_with_extended(_im, **kwargs)
-    _im.close()
+    model = jwst_utils.datamodel_from_hdulist(hdulist)
+
+    with_wcs = assign_wcs_with_extended(model, **kwargs)
+
+    hdulist.close()
+
     ext2d = Extract2dStep().process(with_wcs)
 
     meta = meta_simpledict(ext2d.meta)["instrument"]
@@ -1214,14 +1220,21 @@ def slice_corners(
             slice_wcs = nirspec.nrs_wcs_set_input(
                 input, i, # wavelength_range=slice_wavelength_range
             )
-            transform = slice_wcs.get_transform("detector", "slit_frame")
 
-            slits = input.meta.wcs.get_transform("gwa", "slit_frame").slits
-            # print("xxx", slits, slits[i])
+            if "slit_frame" in slice_wcs.available_frames:
+                transform = slice_wcs.get_transform("detector", "slit_frame")
 
-            slice_wcs.bounding_box = nirspec.compute_bounding_box(
-                transform, slits[i], slice_wavelength_range, refine=True
-            )
+                slits = input.meta.wcs.get_transform("gwa", "slit_frame").slits
+                # print("xxx", slits, slits[i])
+
+                try:
+                    slice_wcs.bounding_box = nirspec.compute_bounding_box(
+                        transform, slits[i], slice_wavelength_range, refine=True
+                    )
+                except ValueError:
+                    slice_wcs.bounding_box = nirspec.compute_bounding_box(
+                        transform, None, slice_wavelength_range, refine=True
+                    )
 
         x, y = wcstools.grid_from_bounding_box(
             slice_wcs.bounding_box, step=(1, 1), center=True

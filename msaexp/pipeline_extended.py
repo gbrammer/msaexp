@@ -711,7 +711,10 @@ def extend_barshadow(
 
 
 def assign_wcs_with_extended(dm, file=None, ranges=EXTENDED_RANGES, **kwargs):
-    """ """
+    """
+    Run `jwst.assign_wcs.AssignWcsStep` with extended wavelength ranges
+    """
+    import jwst
     import jwst.assign_wcs.nirspec
     import jwst.assign_wcs.assign_wcs_step
 

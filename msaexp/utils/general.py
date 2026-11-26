@@ -4745,9 +4745,12 @@ def exposure_ramp_saturation(
         if not os.path.exists(uncal_file):
             return output_file, None
 
-    dm = jwst.datamodels.open(uncal_file)
-
-    result = GroupScaleStep().process(dm)
+    try:
+        dm = jwst.datamodels.open(uncal_file)
+        result = GroupScaleStep().process(dm)
+    except TypeError:
+        dm = jwst.datamodels.RampModel(uncal_file)
+        result = GroupScaleStep().process(dm)
 
     exp = result.meta.exposure
 

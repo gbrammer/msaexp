@@ -401,7 +401,210 @@ def zeroth_order_mask(
 # Overwrite ifu processing to include all detectors
 #
 
-def ifu(input_model, reference_files, slit_y_range=[-.55, .55], limit_detectors=False):
+def ifu(input_model, reference_files, slit_y_range=(-0.55, 0.55), limit_detectors=False):
+    """
+    Wrapper around `~msaexp.fork.assign_wcs.nirspec.ifu_v30` and `~msaexp.fork.assign_wcs.nirspec.ifu_pre_v3`
+    """
+    import jwst
+    from packaging.version import Version
+
+    if Version(jwst.__version__) < Version("3.0"):
+        ifu_func = ifu_pre_v3
+    else:
+        ifu_func = ifu_v30
+
+    pipeline = ifu_func(input_model, reference_files, slit_y_range=slit_y_range, limit_detectors=limit_detectors)
+
+    return pipeline
+
+
+def ifu_v30(input_model, reference_files, slit_y_range=(-0.55, 0.55), limit_detectors=False):
+    """
+    Create the WCS pipeline for NIRSpec IFU data. [taken from jwst=3.0]
+
+    The coordinate frames are:
+
+    * "detector": the science frame
+    * "sca": frame associated with the SCA
+    * "gwa": just before the GWA going from detector to sky
+    * "slit_frame": relative position within each slice in dimensionless units
+    * "slicer": frame associated with the slicer
+    * "msa_frame": at the MSA
+    * "oteip": after the FWA
+    * "oteip_chromcorr": after the chromaticity correction
+    * "v2v3"
+    * "world"
+
+    Parameters
+    ----------
+    input_model : `~stdatamodels.jwst.datamodels.JwstDataModel`
+        The input data model.
+    reference_files : dict
+        Mapping between reftype (keys) and reference file name (vals).
+        Requires the 'ifufore', 'ifuslicer', 'ifupost', 'disperser', 'wavelengthrange',
+        'fpa', 'camera', 'collimator', 'fore', 'chromcorr', and 'ote' reference files.
+    slit_y_range : tuple
+        The slit Y-range for Nirspec slits, relative to (0, 0) in the center.
+
+    Returns
+    -------
+    pipeline : list
+        The WCS pipeline, suitable for input into `gwcs.wcs.WCS`.
+    """
+
+    from jwst.assign_wcs.nirspec import (
+        oteip_to_chromcorr
+    )
+
+    detector = input_model.meta.instrument.detector
+    grating = input_model.meta.instrument.grating
+    filt = input_model.meta.instrument.filter
+    # Check for ifu reference files
+    if (
+        reference_files["ifufore"] is None
+        and reference_files["ifuslicer"] is None
+        and reference_files["ifupost"] is None
+    ):
+        # No ifu reference files, won't be able to create pipeline
+        log_message = "No ifufore, ifuslicer or ifupost reference files"
+        log.critical(log_message)
+        raise RuntimeError(log_message)
+
+    # Check for data actually being present on NRS2
+    log_message = f"No IFU slices fall on detector {detector}"
+
+    if limit_detectors:
+        if detector == "NRS2" and grating.endswith("M"):
+            # Mid-resolution gratings do not project on NRS2.
+            log.critical(log_message)
+            raise NoDataOnDetectorError(log_message)
+        if detector == "NRS2" and grating == "G140H" and filt == "F070LP":
+            # This combination of grating and filter does not project on NRS2.
+            log.critical(log_message)
+            raise NoDataOnDetectorError(log_message)
+
+    slits = np.arange(30)
+    # Get the corrected disperser model
+    disperser = get_disperser(input_model, reference_files["disperser"])
+
+    # Get the default spectral order and wavelength range and record them in the model.
+    sporder, wrange = get_spectral_order_wrange(input_model, reference_files["wavelengthrange"])
+    input_model.meta.wcsinfo.waverange_start = wrange[0]
+    input_model.meta.wcsinfo.waverange_end = wrange[1]
+    input_model.meta.wcsinfo.spectral_order = sporder
+
+    # DMS to SCA transform
+    dms2detector = dms_to_sca(input_model)
+    dms2detector.name = "dms2sca"
+
+    # DETECTOR to GWA transform
+    det2gwa = detector_to_gwa(reference_files, input_model.meta.instrument.detector, disperser)
+    det2gwa.name = "det2gwa"
+
+    # GWA to SLIT
+    gwa2slit = gwa_to_ifuslit(slits, input_model, disperser, reference_files, slit_y_range)
+    gwa2slit.name = "gwa2slit"
+
+    # SLIT to MSA transform
+    slit2slicer = ifuslit_to_slicer(slits, reference_files)
+    slit2slicer.name = "slit2slicer"
+
+    # SLICER to MSA Entrance
+    slicer2msa = slicer_to_msa(reference_files)
+    slicer2msa.name = "slicer2msa"
+
+    (
+        det,
+        sca,
+        gwa,
+        slit_frame,
+        slicer_frame,
+        msa_frame,
+        oteip,
+        oteip_chromcorr,
+        v2v3,
+        v2v3vacorr,
+        world,
+    ) = create_frames()
+
+    exp_type = input_model.meta.exposure.type.upper()
+
+    is_lamp_exposure = exp_type in ["NRS_LAMP", "NRS_AUTOWAVE", "NRS_AUTOFLAT"]
+
+    if input_model.meta.instrument.filter == "OPAQUE" or is_lamp_exposure:
+        # If filter is "OPAQUE" or if internal lamp exposure,
+        # the NIRSPEC WCS pipeline stops at the MSA.
+        pipeline = [
+            (det, dms2detector),
+            (sca, det2gwa),
+            (gwa, gwa2slit),
+            (slit_frame, slit2slicer),
+            (slicer_frame, slicer2msa),
+            (msa_frame, None),
+        ]
+        return pipeline
+
+    # MSA to OTEIP transform
+    msa2oteip = ifu_msa_to_oteip(reference_files) & Identity(1)  # for slit
+    msa2oteip.name = "msa2oteip"
+    msa2oteip.inputs = ("x_msa", "y_msa", "lam", "name")
+    msa2oteip.outputs = ("x_ote", "y_ote", "lam", "name")
+
+    # Transform to correct OTEIP for wavelength dependent spatial shifts
+    # due to chromaticity of NIRSpec fore-optics
+    chrom_corr = oteip_to_chromcorr(reference_files) & Identity(1)
+    chrom_corr.name = "chrom_corr"
+    chrom_corr.inputs = ("x_ote", "y_ote", "lam", "name")
+    chrom_corr.outputs = ("x_ote", "y_ote", "lam", "name")
+
+    # OTEIP to V2,V3 transform
+    # This includes a wavelength unit conversion from meters to microns.
+    oteip2v23 = oteip_to_v23(reference_files) & Identity(1)
+    oteip2v23.name = "oteip2v23"
+    oteip2v23.inputs = ("x_ote", "y_ote", "lam", "name")
+    oteip2v23.outputs = ("v2", "v3", "lam", "name")
+
+    # Compute differential velocity aberration (DVA) correction:
+    va_corr = pointing.dva_corr_model(
+        va_scale=input_model.meta.velocity_aberration.scale_factor,
+        v2_ref=input_model.meta.wcsinfo.v2_ref,
+        v3_ref=input_model.meta.wcsinfo.v3_ref,
+    ) & Identity(2)
+    va_corr.name = "va_corr"
+    va_corr.inputs = ("v2", "v3", "lam", "name")
+    va_corr.outputs = ("v2", "v3", "lam", "name")
+
+    # V2, V3 to sky
+    tel2sky = pointing.v23tosky(input_model) & Identity(2)
+    tel2sky.name = "v2v3_to_sky"
+    tel2sky.inputs = ("v2", "v3", "lam", "name")
+    tel2sky.outputs = ("ra", "dec", "lam", "name")
+
+    # Create coordinate frames in the NIRSPEC WCS pipeline"
+    #
+    # The oteip2v2v3 transform converts the wavelength from meters (which is assumed
+    # in the whole pipeline) to microns (which is the expected output)
+    #
+    # "detector", "gwa", "slit_frame", "msa_frame", "oteip", "v2v3", "world"
+
+    pipeline = [
+        (det, dms2detector),
+        (sca, det2gwa),
+        (gwa, gwa2slit),
+        (slit_frame, slit2slicer),
+        (slicer_frame, slicer2msa),
+        (msa_frame, msa2oteip),
+        (oteip, chrom_corr),
+        (oteip_chromcorr, oteip2v23),
+        (v2v3, va_corr),
+        (v2v3vacorr, tel2sky),
+        (world, None),
+    ]
+
+    return pipeline
+
+
+def ifu_pre_v3(input_model, reference_files, slit_y_range=[-.55, .55], limit_detectors=False):
     """
     The Nirspec IFU WCS pipeline.
 
