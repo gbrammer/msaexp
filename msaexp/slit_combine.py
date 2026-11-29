@@ -945,8 +945,12 @@ class SlitGroup:
         self.calculate_slices()
 
         self.parse_data(
-            with_sflat_correction=with_sflat_correction, with_extra_dq=with_extra_dq
+            with_sflat_correction=with_sflat_correction,
+            with_extra_dq=with_extra_dq
         )
+
+        if self.mask.sum() == 0:
+            return None
 
         if sky_file is not None:
             self.get_global_sky(sky_file=sky_file)
@@ -1898,6 +1902,9 @@ class SlitGroup:
 
         self.set_trace_coeffs(degree=2)
 
+        if self.mask.sum() == 0:
+            return None
+
         # Calculate "num_shutters" for bar shadow correction
         # if not self.IS_FIXED_SLIT:
         if self.IS_FIXED_SLIT:
@@ -1908,6 +1915,7 @@ class SlitGroup:
 
         if self.meta["num_shutters"] < 0:
             self.meta["num_shutters"] = len(self.info["shutter_state"][0])
+
         elif self.meta["num_shutters"] == 0:
             self.meta["num_shutters"] = self.unp.N * 1
             self.meta["wrap_barshadow"] = False
@@ -1925,6 +1933,12 @@ class SlitGroup:
             )
         else:
             self.apply_bad_shutter_mask()
+
+        if (VERBOSE_LOG & 4):
+            msg = f'DEBUG mask: valid N={(~bad).sum():<6} parse_data complete'
+            utils.log_comment(
+                utils.LOGFILE, msg, verbose=True
+            )
 
     def flag_hot_cold_pixels(
         self,
@@ -5713,6 +5727,7 @@ def extract_spectra(
                     lookup_prf=prf,
                     **kwargs,
                 )
+
             except RuntimeError:
                 msg = f"\n    failed RuntimeError\n"
                 utils.log_comment(utils.LOGFILE, msg, verbose=VERBOSE_LOG)
