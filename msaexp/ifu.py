@@ -145,7 +145,7 @@ class ExposureCube:
     def preprocess(
         self,
         do_flatfield=True,
-        do_photom=True,
+        do_photom=False,
         extend_wavelengths=True,
         local_sflat=True,
         # run_oneoverf=True,
@@ -781,6 +781,7 @@ def load_ifu_sflat(
 def ifu_sky_from_fixed_slit(
     rate_file="jw02659003001_02101_00001_nrs1_rate.fits",
     slit_names=["S200A1", "S200A2", "S400A1"],
+    clean=True,
     **kwargs,
 ):
     """
@@ -792,98 +793,158 @@ def ifu_sky_from_fixed_slit(
     from jwst.extract_2d import Extract2dStep
 
     from grizli import jwst_utils
+    from . import slit_group
 
-    from .pipeline_extended import assign_wcs_with_extended
+    # from .pipeline_extended import assign_wcs_with_extended
 
-    hdulist = pyfits.open(rate_file)
-    rate_sci = hdulist["SCI"].data * 1
-    rate_err = hdulist["ERR"].data * 1
-    rate_dq = hdulist["DQ"].data * 1
-    rate_var_rnoise = hdulist["VAR_RNOISE"].data * 1
-    rate_var_poisson = hdulist["VAR_POISSON"].data * 1
+    with pyfits.open(rate_file) as hdulist:
+        # Pretend it's a FS file
+        rate_sci = hdulist["SCI"].data * 1
+        rate_err = hdulist["ERR"].data * 1
+        rate_dq = hdulist["DQ"].data * 1
+        rate_var_rnoise = hdulist["VAR_RNOISE"].data * 1
+        rate_var_poisson = hdulist["VAR_POISSON"].data * 1
 
-    ORIG_EXPTYPE = hdulist[0].header["EXP_TYPE"]
-    fixed_slit = "S200A1"
-    if ORIG_EXPTYPE != "NRS_FIXEDSLIT":
-        hdulist[0].header["EXP_TYPE"] = "NRS_FIXEDSLIT"
-        hdulist[0].header["APERNAME"] = f"NRS_{fixed_slit}_SLIT"
-        hdulist[0].header["OPMODE"] = "FIXEDSLIT"
-        hdulist[0].header["FXD_SLIT"] = fixed_slit
+        ORIG_EXPTYPE = hdulist[0].header["EXP_TYPE"]
+        fixed_slit = "S200A1"
+        if ORIG_EXPTYPE != "NRS_FIXEDSLIT":
+            hdulist[0].header["EXP_TYPE"] = "NRS_FIXEDSLIT"
+            hdulist[0].header["APERNAME"] = f"NRS_{fixed_slit}_SLIT"
+            hdulist[0].header["OPMODE"] = "FIXEDSLIT"
+            hdulist[0].header["FXD_SLIT"] = fixed_slit
+            hdulist[0].header["DATAMODL"] = "ImageModel"
+            hdulist[0].header["ACT_ID"] = "01"
+            hdulist[0].header["OBSLABEL"] = "NIRspec"
+            hdulist[0].header["PPSAPER"] = f"NRS_{fixed_slit}_SLIT"
+            hdulist[0].header["TEMPLATE"] = "NIRSpec Fixed Slit Spectroscopy"
 
-    gr = hdulist[0].header["GRATING"]
-    if gr == "PRISM":
-        hdulist[0].header["FILTER"] = "CLEAR"
-    elif gr.startswith("G140"):
-        hdulist[0].header["FILTER"] = "F100LP"
-    elif gr.startswith("G235"):
-        hdulist[0].header["FILTER"] = "F170LP"
-    elif gr.startswith("G395"):
-        hdulist[0].header["FILTER"] = "F290LP"
+        gr = hdulist[0].header["GRATING"]
 
-    model = jwst_utils.datamodel_from_hdulist(hdulist)
+        if gr == "PRISM":
+            hdulist[0].header["FILTER"] = "CLEAR"
+        elif gr.startswith("G140"):
+            hdulist[0].header["FILTER"] = "F100LP"
+        elif gr.startswith("G235"):
+            hdulist[0].header["FILTER"] = "F170LP"
+        elif gr.startswith("G395"):
+            hdulist[0].header["FILTER"] = "F290LP"
 
-    with_wcs = assign_wcs_with_extended(model, **kwargs)
+        # Divide by IFU S-flat
+        sflat, sflat_mask = load_ifu_sflat(
+            grating=hdulist[0].header["GRATING"].lower(),
+            filter=hdulist[0].header["FILTER"].lower(),
+            detector=hdulist[0].header["DETECTOR"].lower(),
+        )
 
-    hdulist.close()
+        for ext in ["SCI", "ERR"]:
+            if ext in hdulist:
+                hdulist[ext].data /= sflat
 
-    ext2d = Extract2dStep().process(with_wcs)
+        for ext in ["VAR_POISSON", "VAR_RNOISE"]:
+            if ext in hdulist:
+                hdulist[ext].data /= sflat**2
 
-    meta = meta_simpledict(ext2d.meta)["instrument"]
-    grating = meta["grating"].upper()
+        hdulist.writeto("fs-" + rate_file, overwrite=True)
+
+        rate_sci = hdulist["SCI"].data * 1.
+
+        grating = hdulist[0].header["GRATING"].lower()
+
+    grp = slit_group.NirspecCalibrated(
+        "fs-" + rate_file,
+        read_slitlet=True,
+        make_plot=False,
+        area_correction=False,
+        run_photom=True,
+        prism_threshold=0.999,
+        preprocess_kwargs=None,
+        mask_zeroth_kwargs=None,
+        just_fixed_slit=True,
+    )
+
+    grp.write_slitlet_files()
 
     wave_grid = msautils.get_standard_wavelength_grid(grating, sample=1.05)
     wave_bin = msautils.array_to_bin_edges(wave_grid)
 
-    sflat_file = "sflat_{grating}-{filter}_{detector}.fits".format(
-        **meta
-    ).lower()
+    # try:
+    #     # jwst v3.0
+    #     model = jwst_utils.datamodel_from_hdulist(hdulist)
+    # except AttributeError:
+    #     model = hdulist
+    #
+    # with_wcs = assign_wcs_with_extended(model, **kwargs)
+    #
+    # hdulist.close()
+    #
+    # ext2d = Extract2dStep().process(with_wcs)
+    #
+    # meta = meta_simpledict(ext2d.meta)["instrument"]
+    # grating = meta["grating"].upper()
+    #
+    # wave_grid = msautils.get_standard_wavelength_grid(grating, sample=1.05)
+    # wave_bin = msautils.array_to_bin_edges(wave_grid)
+    #
+    # sflat_file = "sflat_{grating}-{filter}_{detector}.fits".format(
+    #     **meta
+    # ).lower()
+    #
+    # if not os.path.exists(sflat_file):
+    #     URL_ = (
+    #         "https://s3.amazonaws.com/msaexp-nirspec/ifu-sflat/" + sflat_file
+    #     )
+    #     msg = f"Download SFLAT file from {URL_}"
+    #     utils.log_comment(utils.LOGFILE, msg, verbose=VERBOSITY)
+    #
+    #     sflat_file = download_file(URL_, cache=True)
+    #
+    # with pyfits.open(sflat_file) as sflat_im:
+    #     sflat = sflat_im[0].data
+    #
+    # imask = ~np.isfinite(sflat) & ((rate_dq & 1) == 0)
+    # rate_median = np.median(rate_sci[imask])
+    # rate_sci -= rate_median
 
-    if not os.path.exists(sflat_file):
-        URL_ = (
-            "https://s3.amazonaws.com/msaexp-nirspec/ifu-sflat/" + sflat_file
-        )
-        msg = f"Download SFLAT file from {URL_}"
-        utils.log_comment(utils.LOGFILE, msg, verbose=VERBOSITY)
-
-        sflat_file = download_file(URL_, cache=True)
-
-    with pyfits.open(sflat_file) as sflat_im:
-        sflat = sflat_im[0].data
-
-    imask = ~np.isfinite(sflat) & ((rate_dq & 1) == 0)
-    rate_median = np.median(rate_sci[imask])
-    rate_sci -= rate_median
+    file_prefix = "fs-" + rate_file.split("_rate")[0]
 
     fs = {}
 
-    for slit in ext2d.slits:
-        if slit.name not in slit_names:
+    for slit_name in slit_names:
+        # if slit.name not in slit_names:
+        #     continue
+
+        slit_file = glob.glob(f"{file_prefix}*{slit_name}.fits".lower())
+        if len(slit_file) == 0:
             continue
 
-        msg = f"ifu_sky_from_fixed_slit: {rate_file} {slit.name}"
+        msg = f"ifu_sky_from_fixed_slit: {rate_file} {slit_name}"
         utils.log_comment(utils.LOGFILE, msg, verbose=VERBOSITY)
 
-        slx = slice(slit.xstart - 1, slit.xstart - 1 + slit.xsize)
-        sly = slice(slit.ystart - 1, slit.ystart - 1 + slit.ysize)
-
-        slit_data = (rate_sci / sflat)[sly, slx]
-        # slit_err = (rate_err / sflat)[sly, slx]
-        slit_var_rnoise = (rate_var_rnoise / sflat**2)[sly, slx]
-        slit_var_poisson = (rate_var_poisson / sflat**2)[sly, slx]
-        slit_dq = rate_dq[sly, slx]
-
-        # xspl_int = np.interp(slit.wavelength.flatten(), wave_grid, xspl)
+        # slx = slice(slit.xstart - 1, slit.xstart - 1 + slit.xsize)
+        # sly = slice(slit.ystart - 1, slit.ystart - 1 + slit.ysize)
         #
-        # xbspl = utils.bspline_templates(
-        #     xspl_int, df=nspl, minmax=(0, 1), get_matrix=True
-        # )
-        #
-        # Ax = xbspl.T
-        # yx = slit_data.flatten()
-        ok = np.isfinite((slit_data + slit.wavelength).flatten())  # & (yx > 0)
+        # slit_data = (rate_sci / sflat)[sly, slx]
+        # # slit_err = (rate_err / sflat)[sly, slx]
+        # slit_var_rnoise = (rate_var_rnoise / sflat**2)[sly, slx]
+        # slit_var_poisson = (rate_var_poisson / sflat**2)[sly, slx]
+        # slit_dq = rate_dq[sly, slx]
+
+        with pyfits.open(slit_file[0]) as hdul:
+            slit_header0 = hdul[0].header.copy()
+            slit_header1 = hdul[1].header.copy()
+
+            # phot_corr = 1.e-12 * slit_header1["PIXAR_SR"]
+
+            slit_data = hdul["SCI"].data * 1
+            slit_var_rnoise = hdul["VAR_RNOISE"].data * 1
+            slit_var_poisson = hdul["VAR_POISSON"].data * 1
+            slit_dq = hdul["DQ"].data * 1
+            slit_wave = hdul["WAVELENGTH"].data * 1
+
+        ok = np.isfinite((slit_data + slit_wave).flatten())
         ok &= (slit_dq.flatten() & (1 + 1024 + 4096)) == 0
 
-        wavef = slit.wavelength.flatten()
+        wavef = slit_wave.flatten()
 
         med = binned_statistic(
             wavef[ok],
@@ -910,24 +971,50 @@ def ifu_sky_from_fixed_slit(
         slit_ptab = utils.GTable()
         slit_ptab.meta["rate_file"] = rate_file
         slit_ptab.meta["ny"], slit_ptab.meta["nx"] = slit_data.shape
-        slit_ptab.meta["fsname"] = slit.name
-        slit_ptab.meta["datamed"] = rate_median
-        for k in ["xstart", "xsize", "ystart", "ysize"]:
-            slit_ptab.meta[k] = getattr(slit, k)
+        slit_ptab.meta["fsname"] = slit_name
 
-        for k in meta:
-            slit_ptab.meta[k] = meta[k]
+        slit_ptab.meta["xstart"] = slit_header1["SLTSTRT1"]
+        slit_ptab.meta["xsize"] = slit_header1["SLTSIZE1"]
+        slit_ptab.meta["ystart"] = slit_header1["SLTSTRT2"]
+        slit_ptab.meta["ysize"] = slit_header1["SLTSIZE2"]
 
-        slit_ptab["wave"] = slit.wavelength.flatten()
+        slx = slice(
+            slit_ptab.meta["xstart"]-1,
+            slit_ptab.meta["xstart"]-1 + slit_ptab.meta["xsize"]
+        )
+
+        sly = slice(
+            slit_ptab.meta["ystart"]-1,
+            slit_ptab.meta["ystart"]-1 + slit_ptab.meta["ysize"]
+        )
+
+        for k in ["PIXAR_SR", "PHOTMJSR"]:
+            if k in slit_header1:
+                slit_ptab.meta[k.lower()] = slit_header1[k]
+
+        # for k in ["xstart", "xsize", "ystart", "ysize"]:
+        #     slit_ptab.meta[k] = getattr(slit, k)
+        #
+        # for k in meta:
+        #     slit_ptab.meta[k] = meta[k]
+
+        slit_ptab["wave"] = slit_wave.flatten()
         slit_ptab["data"] = slit_data.flatten()
+        slit_ptab["data_sflat"] = rate_sci[sly, slx].flatten()
         slit_ptab["var_rnoise"] = slit_var_rnoise.flatten()
         slit_ptab["var_poisson"] = slit_var_poisson.flatten()
-        # slit_ptab["err"] = slit_err.flatten()
         slit_ptab["dq"] = slit_dq.flatten()
         slit_ptab["ok"] = ok
         slit_ptab["valid"] = valid
 
-        fs[slit.name] = slit_ptab
+        fs[slit_name] = slit_ptab
+
+    if clean:
+        fs_files = glob.glob(file_prefix + "*")
+        fs_files.sort()
+        for file in fs_files:
+            print(f"rm {file}")
+            os.remove(file)
 
     return fs
 

@@ -292,6 +292,10 @@ class NirspecCalibrated:
             return None
 
     def run_pipeline(self, ranges=ranges, preprocess_kwargs={}, **kwargs):
+        """
+        Run pipeline
+        """
+
         file = self.file
 
         if self.just_fixed_slit:
@@ -449,6 +453,9 @@ class NirspecCalibrated:
                     )
 
                     for ftype in ["fflat", "sflat", "dflat", "photom"]:
+                        if ftype not in ref_files:
+                            continue
+
                         im[0].header["R_" + ftype.upper()] = ref_files[ftype][
                             "name"
                         ]
@@ -703,8 +710,13 @@ class NirspecCalibrated:
 
         un = utils.Unique(self["exp_index"].flatten()[msk], verbose=False)
         for i, area in zip(self.slit_counter, self.pixel_areas):
+            if area is None:
+                area_ = self.pixel_area_ref
+            else:
+                area_ = area
+
             if i in un.values:
-                pixel_area[msk[un[i]]] = area / self.pixel_area_ref
+                pixel_area[msk[un[i]]] = area_ / self.pixel_area_ref
 
         self.pixel_area = pixel_area.reshape((2048, 2048))
 

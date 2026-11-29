@@ -778,6 +778,7 @@ def run_pipeline(
     make_trace_figures=False,
     run_pathloss=True,
     run_barshadow=True,
+    run_photom=True,
     mask_zeroth_kwargs={},
     **kwargs,
 ):
@@ -825,6 +826,9 @@ def run_pipeline(
 
     run_barshadow : bool
         Run BarShadow step for MSA exposures
+
+    run_photom : bool
+        Run PhotomStep
 
     Returns
     -------
@@ -1188,31 +1192,34 @@ def run_pipeline(
 
     ########
     # Photom
-    phot_step = PhotomStep()
-    phot_filename = phot_step.get_reference_file(last_result, "photom")
-    area_filename = phot_step.get_reference_file(last_result, "area")
+    if run_photom:
+        phot_step = PhotomStep()
+        phot_filename = phot_step.get_reference_file(last_result, "photom")
+        area_filename = phot_step.get_reference_file(last_result, "area")
 
-    phot_step = PhotomStep()
+        phot_step = PhotomStep()
 
-    if full_range is not None:
+        if full_range is not None:
 
-        new_phot_filename = os.path.basename(phot_filename).replace(
-            ".fits", "_ext.fits"
-        )
+            new_phot_filename = os.path.basename(phot_filename).replace(
+                ".fits", "_ext.fits"
+            )
 
-        msg = f"{file}  photom = '{new_phot_filename}'"
-        utils.log_comment(utils.LOGFILE, msg, verbose=VERBOSITY)
+            msg = f"{file}  photom = '{new_phot_filename}'"
+            utils.log_comment(utils.LOGFILE, msg, verbose=VERBOSITY)
 
-        if not os.path.exists(new_phot_filename):
-            pref = extend_photom(phot_filename, ranges=ranges)
-            datamodel_save(pref, new_phot_filename, overwrite=True)
+            if not os.path.exists(new_phot_filename):
+                pref = extend_photom(phot_filename, ranges=ranges)
+                datamodel_save(pref, new_phot_filename, overwrite=True)
 
-        # Apply photom
-        phot_step.override_photom = new_phot_filename
-        result = phot_step.run(last_result)
+            # Apply photom
+            phot_step.override_photom = new_phot_filename
+            result = phot_step.run(last_result)
 
+        else:
+            result = phot_step.run(last_result)
     else:
-        result = phot_step.run(last_result)
+        result = last_result
 
     ########
     # Figure
