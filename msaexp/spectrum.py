@@ -320,6 +320,13 @@ class SpectrumSampler(object):
 
         return orders_
 
+    @property
+    def nanmask(self):
+        """
+        Return an array where ``[not self.valid] = np.nan`` useful for masking
+        on plots
+        """
+        return np.nan**(~self.valid)
 
     def initialize_emission_line(self, nsamp=64):
         """
@@ -2233,11 +2240,13 @@ def fit_redshift(
     file : str
         Spectrum filename
 
-    z0 : (float, float)
-        Redshift range
+    z0 : float, (float, float)
+        Redshift range.  If a scalar or ``z0[1] <= z0[0]`` then fit at fixed
+        ``z0[0]``.
 
-    zstep : (float, float)
-        Step sizes in `dz/(1+z)`
+    zstep : float, (float, float)
+        Grid step sizes in ``dz / (1+z)``.  If two values provided, a second
+        pass is centered on the min(chi2) of the first.
 
     eazy_templates : list, None
         List of `eazy.templates.Template` objects.  If not provided, just use
@@ -2316,6 +2325,17 @@ def fit_redshift(
     spec = read_spectrum(file, sys_err=sys_err, **kwargs)
     is_prism |= spec.grating in ["prism"]
 
+    # Handle cases to fix redshift at z0 or z0[0]
+    if not hasattr(z0, "__len__"):
+        z0 = [z0, z0]
+        zstep = -1
+    else:
+        if z0[1] is None:
+            zstep = -1
+        else:
+            if (z0[1] <= z0[0]) | (z0[1] < 0):
+                zstep = -1
+
     if zstep is None:
         if is_prism:
             step0 = 0.002
@@ -2323,8 +2343,13 @@ def fit_redshift(
         else:
             step0 = 0.001
             step1 = 0.00002
-    else:
+
+    elif hasattr(zstep, "__len__"):
         step0, step1 = zstep
+
+    else:
+        step0 = zstep
+        step1 = -1
 
     if Rline is None:
         if is_prism:
@@ -2333,7 +2358,11 @@ def fit_redshift(
             Rline = 5000
 
     # First pass
-    zgrid = utils.log_zgrid(z0, step0)
+    if step0 > 0:
+        zgrid = utils.log_zgrid(z0, step0)
+    else:
+        zgrid = np.array([z0[0]])
+
     zg0, chi0 = fit_redshift_grid(
         file,
         zgrid=zgrid,
@@ -2349,10 +2378,13 @@ def fit_redshift(
 
     zbest0 = zg0[np.argmin(chi0)]
 
-    # Second pass
-    zgrid = utils.log_zgrid(
-        zbest0 + np.array([-0.005, 0.005]) * (1 + zbest0), step1
-    )
+    if step1 > 0:
+        # Second pass
+        zgrid = utils.log_zgrid(
+            zbest0 + np.array([-0.005, 0.005]) * (1 + zbest0), step1
+        )
+    else:
+        zgrid = np.array([zbest0])
 
     zg1, chi1 = fit_redshift_grid(
         file,
@@ -2370,10 +2402,26 @@ def fit_redshift(
     zbest = zg1[np.argmin(chi1)]
 
     fz, az = plt.subplots(1, 1, figsize=(6, 4))
-    az.plot(zg0, chi0)
-    az.plot(zg1, chi1)
 
-    az.set_ylim(chi1.min() - 50, chi1.min() + 10**2)
+    az_ylim = chi1.min() - 50, chi1.min() + 10**2
+
+    if len(zg0) > 1:
+        az.plot(zg0, chi0)
+        if len(zg1) > 1:
+            az.plot(zg1, chi1)
+    else:
+        az.vlines(zg0, *az_ylim, linestyle=":", color="tomato")
+        az.scatter(zg0, chi1, marker="o", color="tomato")
+        az.text(
+            zg0[0],
+            chi1.min() - 10,
+            f"fix z={zg0[0]:.5f}",
+            ha="center", va="top",
+            color="tomato",
+            bbox={"fc": "w", "ec": "None", "alpha": 0.8}
+        )
+
+    az.set_ylim(az_ylim)
     az.grid()
     az.set_xlabel("redshift")
     az.set_ylabel(r"$\chi^2$")
